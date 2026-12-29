@@ -84,8 +84,14 @@ if (Test-Path -LiteralPath $symbols) { Move-Item -LiteralPath $symbols -Destinat
 Set-Location $source
 # Use the hosted VS 2022 v143 toolset and Windows SDK. Record exact installed patch levels.
 $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-$vs = & $locator -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (!$vs) { throw 'VS 2022 C++ tools missing' }
+$instances = & $locator -all -products '*' -prerelease -property installationPath
+$vs = foreach ($instance in $instances) {
+    Write-Host "Checking $instance"
+    $tools = Get-ChildItem "$instance/VC/Tools/MSVC" -Directory -ErrorAction SilentlyContinue
+    Write-Host "Toolsets $($tools.Name)"
+    if ($tools.Name -like '14.44.*') { $instance; break }
+}
+if (!$vs) { throw 'MSVC 14.44 missing' }
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -vcvars_ver=14.44 -winsdk=10.0.26100.0' | Out-Null
 if ($env:VCToolsVersion -notlike '14.44.*' -or $env:WindowsSDKVersion.TrimEnd('\') -ne '10.0.26100.0') {
