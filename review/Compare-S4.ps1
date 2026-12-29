@@ -99,12 +99,14 @@ if ($env:VCToolsVersion -notlike '14.44.*' -or $env:WindowsSDKVersion.TrimEnd('\
 }
 Write-Host "MSVC $env:VCToolsVersion Windows SDK $env:WindowsSDKVersion"
 $target = 'x86_64-pc-windows-msvc'
-$env:RUSTUP_TOOLCHAIN = "1.95.0-$target"
+$env:RUSTUP_TOOLCHAIN = "1.88.0-$target"
 rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
 rustc -Vv
 cargo -V
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
 cargo fetch --locked --target $target
+$lld=(Get-Command lld-link.exe -ErrorAction SilentlyContinue).Source
+if($lld){ & $lld --version; $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld }
 cargo build --frozen --release --target $target --bin s4mk3-hid-midi-bridge
 $engine = Join-Path $source "target/$target/release/s4mk3-hid-midi-bridge.exe"
 $resources = Join-Path $publish 'Resources'
@@ -121,10 +123,96 @@ New-Item -ItemType Directory -Path $notices -Force | Out-Null
 foreach ($file in 'LICENSE.TXT','THIRD-PARTY-NOTICES.TXT') {
     Copy-Item -LiteralPath (Join-Path $runtime $file) -Destination $notices
 }
+
+Set-Location $root
+New-Item -ItemType Directory inspect | Out-Null
+Set-Location inspect
+'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup></Project>' | Set-Content Inspect.csproj
+@'
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Security.Cryptography;
+using System.Collections.Generic;
+using var zip=ZipFile.OpenRead("../published.zip");
+byte[] Read(string name){using var s=zip.GetEntry(name).Open();using var m=new MemoryStream();s.CopyTo(m);return m.ToArray();}
+string Hash(byte[] b)=>Convert.ToHexString(SHA256.HashData(b));
+foreach(var name in new[]{"S4Bridge.dll","S4Bridge.exe","Resources/s4mk3-hid-midi-bridge.exe"}){
+ var a=Read(name);var b=File.ReadAllBytes("../portable/"+name);
+ using var x=new PEReader(new MemoryStream(a));using var y=new PEReader(new MemoryStream(b));
+ Console.WriteLine($"CHECK {name} bytes {a.Length}/{b.Length} machine {x.PEHeaders.CoffHeader.Machine}/{y.PEHeaders.CoffHeader.Machine}");
+ foreach(var sec in x.PEHeaders.SectionHeaders){var other=y.PEHeaders.SectionHeaders.FirstOrDefault(s=>s.Name==sec.Name);Console.WriteLine($"CHECK {name} {sec.Name} equal={other.SizeOfRawData==sec.SizeOfRawData && a.AsSpan(sec.PointerToRawData,sec.SizeOfRawData).SequenceEqual(b.AsSpan(other.PointerToRawData,other.SizeOfRawData))}");}
+ if(name=="S4Bridge.exe"){foreach(var p in new[]{a,b}){var off=BitConverter.ToInt32(p,60);Array.Clear(p,off+8,4);Array.Clear(p,off+88,4);}Console.WriteLine("CHECK apphost ignoring PE timestamp/checksum="+a.SequenceEqual(b));}
+ if(name!="S4Bridge.dll")continue;
+ Dictionary<string,string> Scan(PEReader pe){var md=pe.GetMetadataReader();var map=new Dictionary<string,string>();int n=0;
+ foreach(var h in md.MethodDefinitions){var m=md.GetMethodDefinition(h);var t=md.GetTypeDefinition(m.GetDeclaringType());string key=$"{++n}:{md.GetString(t.Namespace)}.{md.GetString(t.Name)}.{md.GetString(m.Name)}";var v=Hash(md.GetBlobBytes(m.Signature))+m.Attributes+m.ImplAttributes;
+ if(m.RelativeVirtualAddress!=0){var body=pe.GetMethodBody(m.RelativeVirtualAddress);v+=Hash(pe.GetSectionData(m.RelativeVirtualAddress).GetContent(0,body.Size).ToArray());}map[key]=v;}return map;}
+ var l=Scan(x);var r=Scan(y);var diff=l.Keys.Union(r.Keys).Where(k=>!l.ContainsKey(k)||!r.ContainsKey(k)||l[k]!=r[k]).ToList();Console.WriteLine($"CHECK methods {l.Count}/{r.Count} differing keys/bodies={diff.Count} sample={string.Join(",",diff.Take(6))}");
+ byte[] Res(PEReader p){var d=p.PEHeaders.CorHeader.ResourcesDirectory;return p.GetSectionData(d.RelativeVirtualAddress).GetContent(0,d.Size).ToArray();}
+ Console.WriteLine("CHECK managed resources equal="+Res(x).SequenceEqual(Res(y)));
+ byte[] Normal(PEReader p){var m=p.GetMetadata();var b=m.GetContent().ToArray();var md=p.GetMetadataReader();var id=md.GetGuid(md.GetModuleDefinition().Mvid).ToByteArray();int i=b.AsSpan().IndexOf(id);if(i>=0)Array.Clear(b,i,16);return b;}
+ Console.WriteLine("CHECK metadata except MVID equal="+Normal(x).SequenceEqual(Normal(y)));
+}
+'@ | Set-Content Program.cs
+& $dotnet run --project Inspect.csproj -c Release -p:NuGetAudit=false
+Set-Location $source
+
+cargo metadata --locked --filter-platform $target --format-version 1 | Set-Content "$root/cargo.json" -Encoding utf8
+Set-Location $root
+@'
+import json,zipfile,hashlib,shutil,re,sys,xml.etree.ElementTree as ET
+from pathlib import Path
+p=Path('portable');z=zipfile.ZipFile('published.zip'); sha=lambda b:hashlib.sha256(b).hexdigest(); write=lambda f,o:(p/f).write_text(json.dumps(o,indent=2),encoding='utf8')
+def compare(a,b,path=''):
+ if isinstance(a,dict) and isinstance(b,dict):
+  for k in sorted(a.keys()|b.keys()):
+   if k not in a or k not in b:yield path+'/'+k+' missing side'
+   else:yield from compare(a[k],b[k],path+'/'+k)
+ elif a!=b:yield path+' '+str(a)[:90]+' vs '+str(b)[:90]
+for f in ['S4Bridge.deps.json','S4Bridge.runtimeconfig.json']:
+ a=json.loads(z.read(f));b=json.loads((p/f).read_bytes());d=list(compare(a,b));print('CHECK',f,'semantic differences',len(d),d[:8])
+ if 'deps' in f:
+  assets={Path(k).name for pkg in b['targets'][b['runtimeTarget']['name']].values() for typ in ['runtime','native'] for k in pkg.get(typ,{}) if k.endswith(('.dll','.exe'))};print('CHECK declared runtime assets',len(assets),'absent',sorted(k for k in assets if not (p/k).exists())[:20])
+old=json.loads(z.read('rust-license-manifest.json'));meta=json.loads(Path('cargo.json').read_bytes());pkgs=meta['packages'];ids={x['id'] for x in meta['resolve']['nodes']};pkgs=[x for x in pkgs if x['id'] in ids];keys=lambda arr:{x['name']+'@'+x['version'] for x in arr};prior=keys(old['packages']);actual=keys(pkgs);print('CHECK published target',old.get('platform'),'MSVC metadata',len(actual),'old',len(prior),'only old',len(prior-actual),sorted(prior-actual)[:20],'only new',len(actual-prior),sorted(actual-prior)[:20]);print('CHECK target-specific',sorted(k for k in actual if 'mingw' in k or 'windows_x86_64' in k))
+pattern=re.compile(r'^(licen[sc]e|copyright|copying|notice|unlicense|authors|third.party)',re.I)
+def save(group,key,name,data):
+ dest=p/'notices'/group/key/Path(name).name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data);return dest.relative_to(p).as_posix()
+rust=[]
+for x in pkgs:
+ root=Path(x['manifest_path']).parent;key=x['name']+'-'+x['version'];files=[q for q in root.iterdir() if q.is_file() and pattern.search(q.name)];files+=[q for q in (root/'LICENSES').glob('*') if q.is_file()];notices=[save('rust',key,q.name,q.read_bytes()) for q in files];rust.append(dict(name=x['name'],version=x['version'],license=x['license'],manifest_sha256=sha(Path(x['manifest_path']).read_bytes()),notices=notices))
+write('rust-license-manifest.json',dict(platform='x86_64-pc-windows-msvc',scope='Cargo metadata including build dependencies; evaluation only',packages=rust))
+nu=[]
+for q in Path('nuget').rglob('*.nupkg'):
+ with zipfile.ZipFile(q) as n:
+  xml=ET.fromstring(n.read(next(k for k in n.namelist() if k.endswith('.nuspec'))));get=lambda k:xml.findtext('.//{*}'+k);lic=get('license');files=[k for k in n.namelist() if not k.endswith('/') and (pattern.search(Path(k).name) or k==lic)];nu.append(dict(name=get('id'),version=get('version'),license=lic or get('licenseUrl'),sha256=sha(q.read_bytes()),notices=[save('nuget',q.stem,k,n.read(k)) for k in files]))
+write('nuget-license-manifest.json',nu)
+for label,arr in [('Rust',rust),('NuGet',nu)]:
+ gaps=[x['name'] for x in arr if not x['notices']];print('CHECK',label,'packages',len(arr),'without package notice files',len(gaps),gaps[:25])
+(p/'PACKAGE-STATUS.txt').write_text('Independent evaluation only. Unsigned Windows x64 self-contained .NET host. Extract entire folder. External MIDI services and hardware not bundled. License review incomplete. Do not redistribute.')
+write('runtime-manifest.json',dict(rid='win-x64',runtime='10.0.14',files=[dict(Path=q.relative_to(p).as_posix(),Bytes=q.stat().st_size,Sha256=sha(q.read_bytes())) for q in sorted(p.rglob('*')) if q.is_file()]))
+'@ | Set-Content audit.py
+python audit.py
+
 $builtZip = Join-Path $root 'independent-win-x64.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($publish, $builtZip)
 $built = Get-ZipInventory $builtZip
 Write-Host "Independent ZIP SHA256 $((Get-FileHash -LiteralPath $builtZip).Hash)"
+
+$testDir = Join-Path $root 'validation'
+[IO.Compression.ZipFile]::ExtractToDirectory($builtZip,$testDir)
+$manifest=Get-Content "$testDir/runtime-manifest.json" -Raw | ConvertFrom-Json
+foreach($row in $manifest.files){if((Get-FileHash -LiteralPath (Join-Path $testDir $row.Path)).Hash -ne $row.Sha256){throw 'Integrity failure'}}
+if($manifest.files.Count+1 -ne $built.Count){throw 'Manifest count mismatch'}
+Write-Host "CHECK verified $($manifest.files.Count) files after extraction"
+Set-Location $testDir
+& './Resources/s4mk3-hid-midi-bridge.exe' --midi-backend bloop --generate-mapping "$root/check.djayMidiMapping"
+if((Get-FileHash "$root/check.djayMidiMapping").Hash -ne $reference['Resources/S4 MK3 Bridge Windows.djayMidiMapping']){throw 'Mapping mismatch'}
+Write-Host 'CHECK clean extraction mapping passed'
+Set-Location $root
+
 $names = @($reference.Keys) + @($built.Keys) | Sort-Object -Unique
 $rows = foreach ($name in $names) {
     $status = if (!$built.ContainsKey($name)) { 'missing' }
