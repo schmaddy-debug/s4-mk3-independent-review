@@ -91,6 +91,27 @@ if sys.argv[1]=='licenses':
  m=json.loads(Path('meta.json').read_bytes());pm=json.loads(Z.read('rust-license-manifest.json'));old=pm['packages'];idx=lambda rows:{(x['name'],x['version']):x for x in rows};a=idx(old);b=idx(m['packages']);audit('Cargo',pm.get('platform'),'published and resolved',len(a),len(b),'published only',sorted(a.keys()-b.keys())[:12],'build only',sorted(b.keys()-a.keys())[:12]);audit('manifest schema',sorted(old[0].keys()));print('AUDIT first entry',str(old[0])[:650])
  normal=set(re.findall(r'^([\w-]+) v([^\s]+)',Path('normal.txt').read_text(encoding='utf-8-sig'),re.M));audit('normal dependency names and versions including root',len(normal));audit('selected versions',sorted(k for k in b if k[0] in ['mio','wgpu','naga','hidapi','windows_x86_64_gnu','tokio','encdr','nusb','process-wrap','midir','interprocess']))
  pack=Path('worker-evaluation');pack.mkdir(exist_ok=True);records=[];unmatched=[];checked=0;refonly=[];gaps=[];hashdiff=[]
+ import tomllib,urllib.request
+ locked=idx(tomllib.loads((Path(m['workspace_root'])/'Cargo.lock').read_text())['package']);checks=0;bad=[];vcsfound=[]
+ for k,entry in a.items():
+  dig=entry.get('cargo_lock_checksum');lk=locked.get(k,{}).get('checksum')
+  if dig or lk:
+   checks+=1
+   if not dig or not lk or dig.lower()!=lk.lower():bad.append(k)
+ audit('registry checksums compared',checks,'mismatched',bad[:12]);print('AUDIT nonregistry sources',[(k,b[k]['source']) for k in b if not locked.get(k,{}).get('checksum')])
+ def from_source(pkg,base,sub,raw,orig):
+  name=pkg['name'];pin=base/'.cargo_vcs_info.json';git=(json.loads(pin.read_bytes())['git']['sha1'] if pin.exists() else (pkg.get('source') or '').split('#')[-1]);repository=(pkg.get('repository') or '').rstrip('/').removesuffix('.git');print('AUDIT NOTICE provenance',name,repository,git,str(orig.get('notice_provenance'))[:500])
+  if name=='encdr':repository='https://github.com/RufusIbiza/Encdr'
+  if not re.fullmatch(r'https://github.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+',repository) or not re.fullmatch('[a-f0-9]{40}',git):return None
+  for parent in [base,base.parent,base.parent.parent]:
+   if name=='encdr' and (parent/sub).is_file() and (parent/sub).read_bytes()==raw:return 'pinned Encdr checkout '+git
+  for leaf in dict.fromkeys([sub,sub+'.md','LICENSE','LICENSE.md']):
+   url=repository.replace('github.com','raw.githubusercontent.com')+'/'+git+'/'+leaf
+   try:
+    with urllib.request.urlopen(url,timeout=10) as response:data=response.read(800000)
+    if data==raw:return url
+   except OSError:pass
+  return None
  def put(k,data,origin):
   f=pack/k;assert f.resolve().is_relative_to(pack.resolve());f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data);records.append(dict(path=k,sha256=H(data),origin=origin))
  for k,pkg in sorted(b.items()):
@@ -105,11 +126,15 @@ if sys.argv[1]=='licenses':
    q=base/sub
    if q.is_file():files[sub]=q
    elif re.fullmatch(r'(?i)(license|copying|notice|unlicense)[a-z0-9._-]*',sub):
-    raw=Z.read(f);assert b'\x00' not in raw and not raw.startswith(b'MZ');put(f,raw,'verified release notice for '+name+' '+version);refonly.append(f)
+    raw=Z.read(f);assert b'\x00' not in raw and not raw.startswith(b'MZ');origin=from_source(pkg,base,sub,raw,orig)
+    if origin:vcsfound.append((name,sub,origin))
+    else:refonly.append(f)
+    put(f,raw,origin or 'verified release notice for '+name+' '+version)
   for sub,q in files.items():
    key=prefix+sub;raw=q.read_bytes();put(key,raw,'Cargo source')
    if key in Z.namelist() and H(raw)!=H(Z.read(key)):hashdiff.append(key)
   if not any(r['path'].startswith(prefix) for r in records):gaps.append(name)
+ audit('source notices independently confirmed',len(vcsfound));print('AUDIT originals',vcsfound)
  audit('manifest digests checked',checked,'unequal',unmatched[:25]);audit('notice gaps',gaps,'unequal texts',hashdiff[:12],'supplemental reference texts',refonly)
  llvm=Path(sys.argv[2]);files=[q for q in llvm.rglob('*') if q.is_file() and re.match(r'(?i)^(license|copying|notice)',q.name)];hashes={H(q.read_bytes()):q for q in files};audit('toolchain license files',[(str(q.relative_to(llvm)),H(q.read_bytes())[:10]) for q in files][:18]);hits=[];other=[]
  for path in Z.namelist():
@@ -118,7 +143,7 @@ if sys.argv[1]=='licenses':
   if q:put(path,q.read_bytes(),'pinned LLVM-MinGW');hits.append(Path(path).name)
   else:other.append(Path(path).name)
  for q in files:
-  if H(q.read_bytes()) not in {r['sha256'] for r in records}:put('notices/llvm-mingw/current/'+q.relative_to(llvm).as_posix(),q.read_bytes(),'pinned LLVM-MinGW')
+  if 'x86_64-w64-mingw32' in q.parts and H(q.read_bytes()) not in {r['sha256'] for r in records}:put('notices/llvm-mingw/current/'+q.relative_to(llvm).as_posix(),q.read_bytes(),'pinned LLVM-MinGW')
  audit('LLVM-MinGW exact source notices',hits,'unmatched release notices',other);audit('GNU target notice paths',[r['path'] for r in records if '/windows_x86_64_gnu/' in r['path']]);audit('all notice files',len(records))
  (pack/'worker-notices.json').write_text(json.dumps(dict(scope='internal evaluation only',records=records,packages=[dict(name=k[0],version=k[1],license=pkg['license'],manifest=H(Path(pkg['manifest_path']).read_bytes()),normal=k in normal) for k,pkg in sorted(b.items())]),indent=2),encoding='utf8');sys.exit(0)
 md=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
@@ -136,7 +161,7 @@ class Image:
    if sec<1 or sec>len(p.sections) or p.sections[sec-1].Name.rstrip(b'\0')!=b'.text':continue
    if name.startswith(b'\0\0\0\0'):
     k=strings+rd(name,4);name=raw[k:raw.find(b'\0',k,k+4096)]
-   name=name.rstrip(b'\0').decode('ascii','replace');name=re.sub(r'17h[0-9a-f]{16}E$','E',name)
+   name=name.rstrip(b'\0').decode('ascii','replace');name=re.sub(r'\.llvm\.\d+$','',name);name=re.sub(r'17h[0-9a-f]{16}E$','E',name)
    if name and not name.startswith(('.','$','Ltmp')):self.syms[start+val]=name
   sec=self.S['.pdata'];dat=raw[sec.PointerToRawData:sec.PointerToRawData+sec.Misc_VirtualSize];self.ranges={a:b for a,b,u in struct.iter_unpack('<III',dat[:len(dat)//12*12]) if a>=start and b>a and b<=start+self.S['.text'].Misc_VirtualSize}
   audit(title,'bytes',len(raw),'SHA256',H(raw),'symbols',cnt,'text names',len(self.syms),'unwind ranges',len(self.ranges),'resource RVA/size',o.DATA_DIRECTORY[2].VirtualAddress,o.DATA_DIRECTORY[2].Size,'link version',str(o.MajorLinkerVersion)+'.'+str(o.MinorLinkerVersion),'DLL characteristics',hex(o.DllCharacteristics),'timestamp',fs.TimeDateStamp,'import count',len(set(self.iat.values())))
@@ -183,9 +208,82 @@ class Image:
   def unique(obj):
    cnt=D(obj.funcname.values());return {n:obj.funs[a] for a,n in obj.funcname.items() if n and cnt[n]==1 and 's4mk3' in n}
   l=unique(self);r=unique(other);over=l.keys()&r.keys();diff=sorted(k for k in over if l[k][1]!=r[k][1]);audit(title,'unique worker symbols',len(l),len(r),'shared',len(over),'raw/normalized/context same',[sum(l[k][i]==r[k][i] for k in over) for i in range(3)]);print('AUDIT different worker shapes',[(k[:120],l[k][3],r[k][3]) for k in diff[:14]]);print('AUDIT worker only',sorted(l.keys()-r.keys())[:6],sorted(r.keys()-l.keys())[:6]);
-ref=Image('published',P);ref.scan()
-for f in sys.argv[1:]:
- candidate=Image(f,Path(f).read_bytes());candidate.scan();ref.diff(candidate)
+
+def detail(img):
+ # COFF symbol extents supplement unwind ranges for leaf routines. Never count ambiguous tails as exact bodies.
+ text=img.S['.text'];base=text.VirtualAddress;end=base+text.Misc_VirtualSize;off=text.PointerToRawData-base;syms=sorted(img.syms);result={};ranges=img.ranges;blob=img.b
+ regions=[(s.VirtualAddress,s.VirtualAddress+s.Misc_VirtualSize,k,s.PointerToRawData-s.VirtualAddress) for k,s in img.S.items()]
+ def loc(t):
+  for lo,hi,key,add in regions:
+   if lo<=t<hi:return key,t+add
+  return 'outside',0
+ def label(t):
+  if t in img.iat:return 'import:'+img.iat[t]
+  if t in img.syms:return 'symbol:'+img.syms[t]
+  sect,pos=loc(t)
+  if sect in ('.rdata','.data') and pos+16<len(blob):
+   ptr=struct.unpack_from('<Q',blob,pos)[0]-img.base
+   if ptr in img.syms:return 'fnptr:'+img.syms[ptr]
+   if ptr in img.iat:return 'iatptr:'+img.iat[ptr]
+   if 0<=ptr<img.pe.OPTIONAL_HEADER.SizeOfImage:
+    target,where=loc(ptr);return 'ptr:'+target+':'+blob[where:where+12].hex()
+   return 'data:'+sect+':'+blob[pos:pos+16].hex()
+  return sect
+ rip=re.compile(r'\[rip(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
+ for i,lo in enumerate(syms):
+  name=img.syms[lo]
+  if 's4mk3' not in name:continue
+  hi=ranges.get(lo,syms[i+1] if i+1<len(syms) else end)
+  data=blob[off+lo:off+hi];ops=[];calls=[];datarefs=[];used=0
+  for addr,size,op,arg in md.disasm_lite(data,lo):
+   used+=size
+   if (op=='call' or op.startswith('j') or op.startswith('loop')) and arg.startswith('0x'):
+    target=int(arg,16)
+    if lo<=target<hi:arg='self+'+str(target-lo)
+    else:arg='other';calls.append((len(ops),label(target)))
+   elif 'rip' in arg:
+    match=rip.search(arg)
+    if match:
+     t=addr+size+int(match[2] or '0',0)*(-1 if match[1]=='-' else 1);v=label(t);arg=arg[:match.start()]+'[rip]'+arg[match.end():]
+     if op=='call' or op.startswith('j'):calls.append((len(ops),v))
+     else:datarefs.append((len(ops),v))
+   ops.append(op+' '+arg)
+  if lo not in ranges:
+   while ops and (ops[-1].startswith('int3 ') or ops[-1].startswith('nop ')):ops.pop()
+  result[lo]=(name,ops,calls,datarefs,used==len(data),lo in ranges)
+ return result
+
+def pairwise(left,right,tag):
+ for mode in (True,False):
+  L=[v for v in left.values() if v[5]==mode and v[4]];R=[v for v in right.values() if v[5]==mode and v[4]];label=tag+(' unwind' if mode else ' other COFF spans')
+  def multiset(arr,depth):return D((v[0],*(tuple(q) for q in v[1:1+depth])) for v in arr)
+  matches=[sum((multiset(L,d)&multiset(R,d)).values()) for d in range(4)];audit(label,'worker spans',len(L),len(R),'matched names, instruction forms, incl call context, incl data fingerprints',matches)
+  counts=D();changes=[];dataexamples=[];callexamples=[]
+  for n in sorted(set(v[0] for v in L)&set(v[0] for v in R)):
+   lefts=[v for v in L if v[0]==n];rights=[v for v in R if v[0]==n]
+   if len(lefts)!=1 or len(rights)!=1:continue
+   _,a,c,e,_,_=lefts[0];_,b,d,f,_,_=rights[0];counts['unique']+=1
+   if a!=b:
+    changes.append((n[:140],len(a),len(b),[(i,x,y) for i,(x,y) in enumerate(zip(a,b)) if x!=y][:5]));counts['instructions']+=1
+   if c!=d:
+    counts['calls']+=1
+    for (i,x),(j,y) in zip(c,d):
+     if x!=y:
+      counts['call '+x.split(':')[0]+' > '+y.split(':')[0]]+=1
+      if len(callexamples)<6:callexamples.append((n[:85],x[:95],y[:95]))
+   if e!=f:
+    counts['data']+=1
+    for (i,x),(j,y) in zip(e,f):
+     if x!=y:
+      counts['ref '+x.split(':')[0]+' > '+y.split(':')[0]]+=1
+      if len(dataexamples)<6:dataexamples.append((n[:80],x[:80],y[:80]))
+  audit(label,'unique symbol deltas',dict(counts));print('DETAIL',label,'ops',changes[:12]);print('DETAIL',label,'call targets',callexamples);print('DETAIL',label,'data',dataexamples)
+ audit(tag,'incompletely decoded worker spans',sum(not v[4] for v in left.values()),sum(not v[4] for v in right.values()))
+ref=Image('published',P);ref.scan();left=detail(ref)
+for fn in sys.argv[1:]:
+ img=Image(fn,Path(fn).read_bytes());pairwise(left,detail(img),fn);different=set(ref.iat.values())^set(img.iat.values());audit(fn,'import symmetric difference',len(different),sorted(different)[:6]);print('DETAIL',fn,'named symbol delta',len(set(ref.syms.values())-set(img.syms.values())),len(set(img.syms.values())-set(ref.syms.values())))
+ if fn in ('llvm.exe','link22.exe'):
+  img.scan();ref.diff(img)
 
 '@ | Set-Content "$root/worker.py"
 
@@ -203,16 +301,41 @@ function Build-Worker($label,[string[]]$flags){
  Copy-Item -LiteralPath $built -Destination "$root/$label.exe"
  Write-Host "AUDIT $label SHA256 $((Get-FileHash $built).Hash)"
 }
-Build-Worker 'gcc' @('-C','link-arg=-Wl,--no-insert-timestamp')
-if($useLLVM){Build-Worker 'llvm' $ldFlags}
-foreach($name in 'llvm','gcc'){
+if(!$useLLVM){throw 'LLVM-MinGW unavailable'}
+Build-Worker 'llvm' $ldFlags
+Build-Worker 'opt2' ($ldFlags+@('-C','opt-level=2'))
+# Hold the Cargo graph fixed. Relink against historical UCRT runtimes as diagnostics only.
+foreach($item in @(
+ @('link22','20260616','b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35'),
+ @('link21','20251216','2d96a4b758f7f8deaec5065833fe025aa53cfc5f704d0524002510984da0ccf4'),
+ @('link20','20250709','82babcd6aae4dc3606e8e0471d816989c384b4bf86a139f184a8b4a1b2c2758d')
+)){
+ $name,$ver,$pin=$item
+ $dir="llvm-mingw-$ver-ucrt-x86_64"
+ Set-Location $root
+ if((Get-PSDrive -Name D).Free -lt 3500MB){Write-Host 'AUDIT No free room for more diagnostic versions';break}
+ Receive-VerifiedFile "https://github.com/mstorsjo/llvm-mingw/releases/download/$ver/$dir.zip" "$name.zip" $pin
+ & 7z.exe x -y -bd -bso0 "$name.zip" "$dir/bin/*" "$dir/lib/clang/*" "$dir/x86_64-w64-mingw32/*" "$dir/generic-w64-mingw32/*"
+ $base=Join-Path $root $dir
+ $cc=Join-Path $base 'bin/x86_64-w64-mingw32-clang.exe'
+ & $cc --version
+ & "$base/bin/ld.lld.exe" --version
+ $aliasDir=New-Item -ItemType Directory "$root/compat-$name"
+ $builtins=Get-ChildItem "$base/lib/clang/*/lib/windows/libclang_rt.builtins-x86_64.a" -File | Select-Object -First 1
+ Copy-Item -LiteralPath $builtins.FullName -Destination "$aliasDir/libgcc.a"
+ Copy-Item -LiteralPath "$base/x86_64-w64-mingw32/lib/libunwind.a" -Destination "$aliasDir/libgcc_eh.a"
+ $argsAlt=@('-C',"linker=$cc",'-C','link-self-contained=no','-L',"native=$aliasDir",'-C','link-arg=-Wl,--no-insert-timestamp')
+ Set-Location $source
+ Build-Worker $name $argsAlt
+}
+foreach($name in 'llvm','link22','link21','link20','opt2'){
  if(Test-Path "$root/$name.exe"){$candidates+="$name.exe"}
 }
 if(!$candidates.Count){throw 'No successful GNU candidate'}
 Set-Location $root
 python worker.py @candidates
 Set-Location $source
-foreach($file in $candidates){
+foreach($file in @('llvm.exe')){
  $env:S4_BRIDGE_TEST_EXECUTABLE=Join-Path $root $file
  Write-Host "AUDIT offline test $file"
  cargo test --frozen --release --target $gnu --test windows_engine_cli -- --test-threads=1
@@ -234,6 +357,6 @@ if 'llvm.exe' in sys.argv:
  for v in [False,True]:
   out=Path('verify'+str(v)+'.djayMidiMapping').resolve();subprocess.run([str(dst.resolve()),'--midi-backend','bloop']+(['--djay6-assignable'] if v else [])+['--generate-mapping',str(out)],cwd=pack,check=True,timeout=40);assert out.read_bytes()==Path('llvm.exe'+str(v)+'.djayMidiMapping').read_bytes()
 '@ | Set-Content offline.py
-python offline.py @candidates
+python offline.py llvm.exe
 if($candidates -notcontains 'llvm.exe'){throw 'LLVM-MinGW build needs investigation'}
 'Offline CLI checks and mapping comparisons completed. No binaries retained. Hash differences are recorded above.' | Add-Content $env:GITHUB_STEP_SUMMARY
