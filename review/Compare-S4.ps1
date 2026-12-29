@@ -198,6 +198,9 @@ def scan(b):
 for f in ['S4Bridge.exe','S4Bridge.dll','Resources/s4mk3-hid-midi-bridge.exe']:
  a=z.read(f);b=(p/f).read_bytes();sa,ra=scan(a);sb,rb=scan(b);diff=[k for k in ra.keys()|rb.keys() if ra.get(k)!=rb.get(k)];print('CHECK resource leaves',f,len(ra),len(rb),'changed',diff[:12]);
  for key in diff[:3]:
+  if key[0]==24:
+   norm=lambda data:data.replace(b'\r\n',b'\n').strip().lstrip(b'\xef\xbb\xbf')
+   print('CHECK Windows manifest',f,'normalized equal',norm(ra[key])==norm(rb[key]),'lengths',len(ra[key]),len(rb[key]));print('CHECK XML equal',ET.canonicalize(norm(ra[key]),strip_text=True)==ET.canonicalize(norm(rb[key]),strip_text=True))
   if key[0]==16:
    strings=lambda q:set(re.findall(r'[ -~]{4,}',q.decode('utf-16le','ignore')));l=strings(ra.get(key,b''));r=strings(rb.get(key,b''));print('CHECK version delta',sorted(l-r)[:6],sorted(r-l)[:6])
  if f.startswith('Resources'):
@@ -223,6 +226,21 @@ for label,arr in [('Rust',rust),('NuGet',nu)]:
  gaps=[x['name'] for x in arr if not x['notices']];print('CHECK',label,'packages',len(arr),'without package notice files',len(gaps),gaps[:25])
 
 # Only license documents from the verified reference, never binaries. Keep provenance separate.
+
+# Include nested third-party notices from Cargo sources, preserving their relative paths.
+for pkg,x in zip(pkgs,rust):
+ base=Path(pkg['manifest_path']).parent
+ if pkg['name'] not in ['hidapi','regex-syntax','tracing-core']:continue
+ for q in base.rglob('*'):
+  if not q.is_file() or not pattern.search(q.name) or q.parent==base:continue
+  path='notices/rust/'+x['name']+'/'+x['version']+'/'+q.relative_to(base).as_posix()
+  (p/path).parent.mkdir(parents=True,exist_ok=True);(p/path).write_bytes(q.read_bytes());x['notices'].append(path);print('CHECK nested notice',path)
+for name in ['Microsoft.NETCore.App.Host.win-x64','Microsoft.WindowsDesktop.App.Ref']:
+ base=Path('sdk/packs')/name/'10.0.14'
+ if not base.exists():continue
+ files=[save('nuget',name+'/10.0.14',q.name,q.read_bytes()) for q in base.iterdir() if q.is_file() and pattern.search(q.name)]
+ nu.append(dict(name=name,version='10.0.14',source='verified SDK pack',notices=files))
+
 index=[]
 for group,arr in [('rust',rust),('nuget',nu)]:
  for x in arr:
@@ -295,4 +313,28 @@ $summary += $rows | Group-Object Status | ForEach-Object { "- $($_.Name) $($_.Co
 $summary += $differences | Group-Object Category,Status | ForEach-Object { "- $($_.Name) $($_.Count)" }
 $summary += 'See the inventory CSV in the job log for both SHA-256 columns. No binaries retained.'
 $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+# Separate diagnostic only. Do not mix GNU outputs into the MSVC distribution.
+Set-Location $source
+$gnu='x86_64-pc-windows-gnu'
+$gcc=Get-Command gcc.exe -ErrorAction SilentlyContinue
+if($gcc){
+ & $gcc.Source -dumpmachine
+ & $gcc.Source --version
+ rustup target add $gnu --toolchain $env:RUSTUP_TOOLCHAIN
+ $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$gcc.Source
+ $env:CC_x86_64_pc_windows_gnu=$gcc.Source
+ cargo fetch --locked --target $gnu
+ cargo build --frozen --release --target $gnu --bin s4mk3-hid-midi-bridge
+ $probe=Join-Path $source "target/$gnu/release/s4mk3-hid-midi-bridge.exe"
+ Write-Host "CHECK GNU bytes $((Get-Item $probe).Length) SHA256 $((Get-FileHash $probe).Hash)"
+ Set-Location $root
+ @'
+import zipfile,struct,sys
+for b in [zipfile.ZipFile('published.zip').read('Resources/s4mk3-hid-midi-bridge.exe'),open(sys.argv[1],'rb').read()]:
+ o=struct.unpack_from('<I',b,60)[0];n=struct.unpack_from('<H',b,o+6)[0];s=o+24+struct.unpack_from('<H',b,o+20)[0];print('CHECK GNU versus published sections',[(b[i:i+8].rstrip(b'\0'),struct.unpack_from('<I',b,i+8)[0]) for i in range(s,s+40*n,40)][:20])
+'@ | Set-Content gnu.py
+ python gnu.py $probe
+} else { Write-Host 'CHECK GNU compiler unavailable' }
+
 if ($differences.Count) { throw "Review required for $($differences.Count) discrepancies. See inventory above." }
