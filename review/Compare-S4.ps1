@@ -217,18 +217,43 @@ def detail(img):
   for lo,hi,key,add in regions:
    if lo<=t<hi:return key,t+add
   return 'outside',0
- def label(t):
+ import bisect
+ starts=sorted(img.syms)
+ def destination(t):
   if t in img.iat:return 'import:'+img.iat[t]
   if t in img.syms:return 'symbol:'+img.syms[t]
+  if base<=t<end:
+   i=bisect.bisect_right(starts,t)-1
+   if i>=0:return 'text:'+img.syms[starts[i]]+'+'+str(t-starts[i])
+  return None
+ def mem(t,n):
   sect,pos=loc(t)
-  if sect in ('.rdata','.data') and pos+16<len(blob):
-   ptr=struct.unpack_from('<Q',blob,pos)[0]-img.base
-   if ptr in img.syms:return 'fnptr:'+img.syms[ptr]
-   if ptr in img.iat:return 'iatptr:'+img.iat[ptr]
-   if 0<=ptr<img.pe.OPTIONAL_HEADER.SizeOfImage:
-    target,where=loc(ptr);return 'ptr:'+target+':'+blob[where:where+12].hex()
-   return 'data:'+sect+':'+blob[pos:pos+16].hex()
-  return sect
+  if sect=='outside':return b''
+  sz=img.S[sect].SizeOfRawData;rel=t-img.S[sect].VirtualAddress
+  return blob[pos:pos+max(0,min(n,sz-rel))].ljust(n,b'\0')
+ def address(q):return int.from_bytes(q,'little')-img.base
+ def label(t):
+  d=destination(t)
+  if d:return d
+  sect,pos=loc(t)
+  if sect not in ('.rdata','.data'):return sect
+  data=mem(t,16);p=address(data[:8]);size=int.from_bytes(data[8:],'little');key=sect+':'
+  if 0<size<600 and loc(p)[0]=='.rdata':
+   s=mem(p,size).replace(b'\\',b'/')
+   if s.endswith(b'.rs'):
+    for marker in (b'/registry/src/',b'/git/checkouts/',b'/src/'):
+     if marker in s:s=s.split(marker,1)[1];break
+    return 'rustpath:'+s.decode('utf8','replace')+':'+mem(t+16,8).hex()
+  jumps=[t+x for x in struct.unpack('<4i',data)]
+  if all(base<=v<end for v in jumps):return 'jump:'+str([destination(v) for v in jumps])
+  words=[]
+  for v in [data[:8],data[8:]]:
+   ptr=address(v);area=loc(ptr)[0]
+   if destination(ptr):words.append(destination(ptr))
+   elif area in ('.rdata','.data'):
+    payload=mem(ptr,16);target=address(payload[:8]);words.append(area+':'+(destination(target) or payload.replace(b'\\',b'/').hex()))
+   else:words.append(v.hex())
+  return key+' '.join(words)
  rip=re.compile(r'\[rip(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
  for i,lo in enumerate(syms):
   name=img.syms[lo]
@@ -250,6 +275,20 @@ def detail(img):
    ops.append(op+' '+arg)
   if lo not in ranges:
    while ops and (ops[-1].startswith('int3 ') or ops[-1].startswith('nop ')):ops.pop()
+  if 'screens' in name and ('2ni9lifecycle3run' in name or '8ni_decks3run' in name) and len(ops)>400 and img.title in ('published','llvm.exe','metadata.exe'):
+   j=1028 if 'lifecycle' in name else 402
+   print('TRACE',img.title,name,'window',ops[j-6:j+12],'calls',[(i,x[:220]) for i,x in calls if j-14<=i<j+21],'data',[(i,x[:140]) for i,x in datarefs if j-9<=i<j+15])
+   if img.title=='llvm.exe':
+    words=[int(x.split('0x')[-1],16) for x in ops[j:j+2] if x.startswith('movabs') and '0x' in x]
+    if len(words)==2:
+     vals=words+[z-2**64 for z in words]
+     for pair in (words,words[::-1]):
+      val=pair[0]+(pair[1]<<64);vals.extend([val,val-2**128])
+     for ir in Path('.').glob('S4MK3-HID-MIDI-BRIDGE-*/target/x86_64-pc-windows-gnu/release/deps/*.ll'):
+      content=ir.read_bytes()
+      for val in vals:
+       hit=content.find(str(val).encode())
+       if hit>=0:print('TRACE IR',ir.name,content[hit-240:hit+380].decode('utf8','replace').replace('\n',' '))
   result[lo]=(name,ops,calls,datarefs,used==len(data),lo in ranges)
  return result
 
@@ -281,9 +320,20 @@ def pairwise(left,right,tag):
  audit(tag,'incompletely decoded worker spans',sum(not v[4] for v in left.values()),sum(not v[4] for v in right.values()))
 ref=Image('published',P);ref.scan();left=detail(ref)
 for fn in sys.argv[1:]:
- img=Image(fn,Path(fn).read_bytes());pairwise(left,detail(img),fn);different=set(ref.iat.values())^set(img.iat.values());audit(fn,'import symmetric difference',len(different),sorted(different)[:6]);print('DETAIL',fn,'named symbol delta',len(set(ref.syms.values())-set(img.syms.values())),len(set(img.syms.values())-set(ref.syms.values())))
- if fn in ('llvm.exe','link22.exe'):
+ img=Image(fn,Path(fn).read_bytes());right=detail(img);pairwise(left,right,fn)
+ if fn=='llvm.exe':baseline=right
+ if fn=='metadata.exe' and 'baseline' in globals():pairwise(baseline,right,'only-metadata-changed')
+ different=set(ref.iat.values())^set(img.iat.values());audit(fn,'import symmetric difference',len(different),sorted(different)[:6]);print('DETAIL',fn,'named symbol delta',len(set(ref.syms.values())-set(img.syms.values())),len(set(img.syms.values())-set(ref.syms.values())))
+ if fn in ('llvm.exe','sep.exe','oct.exe','nov.exe'):
   img.scan();ref.diff(img)
+  def group(name):
+   m=re.match(r'_ZN\d+([a-zA-Z_][a-zA-Z_0-9]*?)(?=\d+[a-zA-Z_]|\d+\$|$)',name)
+   if 's4mk3' in name:return 'worker'
+   return (m[1][:38] if m else ('generic' if name.startswith('_ZN') else 'C/unnamed'))
+  def lookup(im):return D((im.funcname[k],v[1]) for k,v in im.funs.items())
+  u=lookup(ref);v=lookup(img);leftonly=u-v;rightonly=v-u
+  audit(fn,'matched by symbol plus instructions',sum((u&v).values()),'unpaired on published side',sum(leftonly.values()),'unpaired on build side',sum(rightonly.values()));print('TRACE unmatched',fn,D(group(k) for k,s in leftonly.elements()).most_common(24));print('TRACE unique names published',fn,sorted(set(ref.syms.values())-set(img.syms.values()))[:23]);print('TRACE unique names build',fn,sorted(set(img.syms.values())-set(ref.syms.values()))[:23])
+
 
 '@ | Set-Content "$root/worker.py"
 
@@ -303,12 +353,13 @@ function Build-Worker($label,[string[]]$flags){
 }
 if(!$useLLVM){throw 'LLVM-MinGW unavailable'}
 Build-Worker 'llvm' $ldFlags
-Build-Worker 'opt2' ($ldFlags+@('-C','opt-level=2'))
+Build-Worker 'metadata' ($ldFlags+@('-C','metadata=s4_diagnostic_only'))
+
 # Hold the Cargo graph fixed. Relink against historical UCRT runtimes as diagnostics only.
 foreach($item in @(
- @('link22','20260616','b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35'),
- @('link21','20251216','2d96a4b758f7f8deaec5065833fe025aa53cfc5f704d0524002510984da0ccf4'),
- @('link20','20250709','82babcd6aae4dc3606e8e0471d816989c384b4bf86a139f184a8b4a1b2c2758d')
+ @('sep','20260922','e3ad77d117a4bea19a7a3b333341824d79a5a371004a10e25b8504e7b3047666'),
+ @('oct','20261020','fd5462b7f5d93b2ff981fcd3f9c7e427e47f3203c64ea91c27bcc444eebd74cd'),
+ @('nov','20261104','552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f')
 )){
  $name,$ver,$pin=$item
  $dir="llvm-mingw-$ver-ucrt-x86_64"
@@ -328,14 +379,22 @@ foreach($item in @(
  Set-Location $source
  Build-Worker $name $argsAlt
 }
-foreach($name in 'llvm','link22','link21','link20','opt2'){
+# Compiler IR on the disposable VM for identifying compiler-generated constants.
+Set-Location $source
+$PSNativeCommandUseErrorActionPreference=$false
+if(Test-Path src/lib.rs){cargo rustc --release --frozen --target $gnu --lib -- --emit=llvm-ir,link}
+cargo rustc --release --frozen --target $gnu --bin $worker -- @ldFlags --emit=llvm-ir,link
+$PSNativeCommandUseErrorActionPreference=$true
+Write-Host "AUDIT IR documents $((Get-ChildItem target/$gnu/release/deps/*.ll -ErrorAction SilentlyContinue).Count)"
+foreach($name in 'llvm','sep','oct','nov','metadata'){
  if(Test-Path "$root/$name.exe"){$candidates+="$name.exe"}
 }
 if(!$candidates.Count){throw 'No successful GNU candidate'}
 Set-Location $root
 python worker.py @candidates
 Set-Location $source
-foreach($file in @('llvm.exe')){
+$candidates=@($candidates | Where-Object { $_ -ne 'metadata.exe' })
+foreach($file in $candidates){
  $env:S4_BRIDGE_TEST_EXECUTABLE=Join-Path $root $file
  Write-Host "AUDIT offline test $file"
  cargo test --frozen --release --target $gnu --test windows_engine_cli -- --test-threads=1
@@ -357,6 +416,6 @@ if 'llvm.exe' in sys.argv:
  for v in [False,True]:
   out=Path('verify'+str(v)+'.djayMidiMapping').resolve();subprocess.run([str(dst.resolve()),'--midi-backend','bloop']+(['--djay6-assignable'] if v else [])+['--generate-mapping',str(out)],cwd=pack,check=True,timeout=40);assert out.read_bytes()==Path('llvm.exe'+str(v)+'.djayMidiMapping').read_bytes()
 '@ | Set-Content offline.py
-python offline.py llvm.exe
+python offline.py @candidates
 if($candidates -notcontains 'llvm.exe'){throw 'LLVM-MinGW build needs investigation'}
 'Offline CLI checks and mapping comparisons completed. No binaries retained. Hash differences are recorded above.' | Add-Content $env:GITHUB_STEP_SUMMARY
