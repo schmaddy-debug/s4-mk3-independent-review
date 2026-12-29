@@ -53,7 +53,8 @@ $clang=Join-Path $llvm 'bin/x86_64-w64-mingw32-clang.exe'
 $compat=New-Item -ItemType Directory "$root/compat"
 # The windows-gnu target requests GCC library names. Map those to the LLVM equivalents for this probe only.
 foreach($pair in @(@('libclang_rt.builtins-x86_64.a','libgcc.a'),@('libunwind.a','libgcc_eh.a'))){
- $lib=Get-ChildItem $llvm -Recurse -File -Filter $pair[0] | Where-Object FullName -Match 'x86_64' | Select-Object -First 1
+ $lib=Get-ChildItem $llvm -Recurse -File -Filter $pair[0] | Where-Object { $_.FullName.Replace('\','/').EndsWith('/x86_64-w64-mingw32/lib/libunwind.a') -or $_.FullName.Replace('\','/').EndsWith('/windows/libclang_rt.builtins-x86_64.a') } | Select-Object -First 1
+ if(!$lib){Get-ChildItem $llvm -Recurse -File -Filter $pair[0] | ForEach-Object {Write-Host $_.FullName};Write-Host 'No alias for missing Windows x64 runtime component'}
  if($lib){Write-Host "AUDIT runtime alias $($lib.FullName) -> $($pair[1])";Copy-Item -LiteralPath $lib.FullName -Destination "$root/compat/$($pair[1])"}
 }
 $ldFlags=@('-C',"linker=$clang",'-C','link-self-contained=no','-L',"native=$root/compat",'-C','link-arg=-Wl,--no-insert-timestamp')
@@ -71,8 +72,8 @@ python -m pip install --disable-pip-version-check --no-deps --only-binary=:all: 
 Set-Location $source
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$gcc
 $env:CC_x86_64_pc_windows_gnu=$gcc
-cargo fetch --locked --target $gnu
-cargo metadata --frozen --filter-platform $gnu --format-version 1 | Set-Content "$root/meta.json" -Encoding utf8
+cargo fetch --locked --target $gnu --target x86_64-pc-windows-msvc
+cargo metadata --locked --filter-platform $gnu --format-version 1 | Set-Content "$root/meta.json" -Encoding utf8
 cargo tree --frozen --target $gnu --edges normal --prefix none --format '{p}' | Sort-Object -Unique | Set-Content "$root/normal.txt"
 
 @'
