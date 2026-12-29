@@ -173,24 +173,70 @@ def compare(a,b,path=''):
    else:yield from compare(a[k],b[k],path+'/'+k)
  elif a!=b:yield path+' '+str(a)[:90]+' vs '+str(b)[:90]
 for f in ['S4Bridge.deps.json','S4Bridge.runtimeconfig.json']:
- a=json.loads(z.read(f));b=json.loads((p/f).read_bytes());d=list(compare(a,b));print('CHECK',f,'semantic differences',len(d),d[:8])
+ a=json.loads(z.read(f));b=json.loads((p/f).read_bytes());d=list(compare(a,b));print('CHECK',f,'semantic differences',len(d),[s for s in d if '/fileVersion 0.0.0.0 vs ' not in s], 'fileVersion-only',sum('/fileVersion 0.0.0.0 vs ' in s for s in d))
  if 'deps' in f:
   assets={Path(k).name for pkg in b['targets'][b['runtimeTarget']['name']].values() for typ in ['runtime','native'] for k in pkg.get(typ,{}) if k.endswith(('.dll','.exe'))};print('CHECK declared runtime assets',len(assets),'absent',sorted(k for k in assets if not (p/k).exists())[:20])
+
+import struct
+# Compare native resources by type/name/language, ignoring PE layout and directory timestamps.
+def scan(b):
+ u=lambda i:struct.unpack_from('<I',b,i)[0];h=lambda i:struct.unpack_from('<H',b,i)[0];pe=u(60);base=pe+24+h(pe+20);secs={};leaves={}
+ for i in range(h(pe+6)):
+  j=base+40*i;name=b[j:j+8].rstrip(b'\0').decode();size,va,raw,ptr=struct.unpack_from('<4I',b,j+8);secs[name]=(size,va,raw,ptr)
+ def pos(rva):return next(ptr+rva-va for size,va,raw,ptr in secs.values() if va<=rva<va+raw)
+ if '.rsrc' in secs:
+  root=secs['.rsrc'][3]
+  def rec(j,k):
+   if len(k)>4:raise ValueError('resource depth')
+   for i in range(h(j+12)+h(j+14)):
+    a=j+16+i*8;tag=u(a);v=u(a+4);off=root+(v&0x7fffffff);key=k+(tag,)
+    if v>>31:rec(off,key)
+    else:
+     start=pos(u(off));leaves[key]=b[start:start+u(off+4)]
+  rec(root,())
+ return secs,leaves
+for f in ['S4Bridge.exe','S4Bridge.dll','Resources/s4mk3-hid-midi-bridge.exe']:
+ a=z.read(f);b=(p/f).read_bytes();sa,ra=scan(a);sb,rb=scan(b);diff=[k for k in ra.keys()|rb.keys() if ra.get(k)!=rb.get(k)];print('CHECK resource leaves',f,len(ra),len(rb),'changed',diff[:12]);
+ for key in diff[:3]:
+  if key[0]==16:
+   strings=lambda q:set(re.findall(r'[ -~]{4,}',q.decode('utf-16le','ignore')));l=strings(ra.get(key,b''));r=strings(rb.get(key,b''));print('CHECK version delta',sorted(l-r)[:6],sorted(r-l)[:6])
+ if f.startswith('Resources'):
+  for label,v,sec in [('published',a,sa),('independent',b,sb)]:
+   print('CHECK worker',label,'sections',[(k,x[0]) for k,x in sec.items()][:25],'markers',[q for q in ['mingw','winpthread','windows-gnu','windows-msvc','GCC:','rustc/6b00bc388','LLVM','lld-link'] if q.lower().encode() in v.lower()]);print('CHECK worker DLL strings',label,sorted(set(re.findall(rb'[a-zA-Z0-9_.-]{3,40}\.dll\x00',v,re.I)))[:35])
+ if f.endswith('.dll'):
+  strings=lambda q:set(re.findall(rb'[A-Za-z0-9/+_.:-]{6,}',q));l=strings(a);r=strings(b);print('CHECK unique DLL strings',len(l-r),len(r-l),[v[:90] for v in sorted(l-r)[:8]],[v[:90] for v in sorted(r-l)[:8]])
+
 old=json.loads(z.read('rust-license-manifest.json'));meta=json.loads(Path('cargo.json').read_bytes());pkgs=meta['packages'];ids={x['id'] for x in meta['resolve']['nodes']};pkgs=[x for x in pkgs if x['id'] in ids];keys=lambda arr:{x['name']+'@'+x['version'] for x in arr};prior=keys(old['packages']);actual=keys(pkgs);print('CHECK published target',old.get('platform'),'MSVC metadata',len(actual),'old',len(prior),'only old',len(prior-actual),sorted(prior-actual)[:20],'only new',len(actual-prior),sorted(actual-prior)[:20]);print('CHECK target-specific',sorted(k for k in actual if 'mingw' in k or 'windows_x86_64' in k))
 pattern=re.compile(r'^(licen[sc]e|copyright|copying|notice|unlicense|authors|third.party)',re.I)
 def save(group,key,name,data):
  dest=p/'notices'/group/key/Path(name).name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data);return dest.relative_to(p).as_posix()
 rust=[]
 for x in pkgs:
- root=Path(x['manifest_path']).parent;key=x['name']+'-'+x['version'];files=[q for q in root.iterdir() if q.is_file() and pattern.search(q.name)];files+=[q for q in (root/'LICENSES').glob('*') if q.is_file()];notices=[save('rust',key,q.name,q.read_bytes()) for q in files];rust.append(dict(name=x['name'],version=x['version'],license=x['license'],manifest_sha256=sha(Path(x['manifest_path']).read_bytes()),notices=notices))
+ root=Path(x['manifest_path']).parent;key=x['name']+'/'+x['version'];files=[q for q in root.iterdir() if q.is_file() and pattern.search(q.name)];files+=[q for q in (root/'LICENSES').glob('*') if q.is_file()];notices=[save('rust',key,q.name,q.read_bytes()) for q in files];rust.append(dict(name=x['name'],version=x['version'],license=x['license'],manifest_sha256=sha(Path(x['manifest_path']).read_bytes()),notices=notices))
 write('rust-license-manifest.json',dict(platform='x86_64-pc-windows-msvc',scope='Cargo metadata including build dependencies; evaluation only',packages=rust))
 nu=[]
 for q in Path('nuget').rglob('*.nupkg'):
  with zipfile.ZipFile(q) as n:
-  xml=ET.fromstring(n.read(next(k for k in n.namelist() if k.endswith('.nuspec'))));get=lambda k:xml.findtext('.//{*}'+k);lic=get('license');files=[k for k in n.namelist() if not k.endswith('/') and (pattern.search(Path(k).name) or k==lic)];nu.append(dict(name=get('id'),version=get('version'),license=lic or get('licenseUrl'),sha256=sha(q.read_bytes()),notices=[save('nuget',q.stem,k,n.read(k)) for k in files]))
+  xml=ET.fromstring(n.read(next(k for k in n.namelist() if k.endswith('.nuspec'))));get=lambda k:xml.findtext('.//{*}'+k);lic=get('license');files=[k for k in n.namelist() if not k.endswith('/') and (pattern.search(Path(k).name) or k==lic)];nu.append(dict(name=get('id'),version=get('version'),license=lic or get('licenseUrl'),sha256=sha(q.read_bytes()),notices=[save('nuget',get('id')+'/'+get('version'),k,n.read(k)) for k in files]))
 write('nuget-license-manifest.json',nu)
 for label,arr in [('Rust',rust),('NuGet',nu)]:
  gaps=[x['name'] for x in arr if not x['notices']];print('CHECK',label,'packages',len(arr),'without package notice files',len(gaps),gaps[:25])
+
+# Only license documents from the verified reference, never binaries. Keep provenance separate.
+index=[]
+for group,arr in [('rust',rust),('nuget',nu)]:
+ for x in arr:
+  prefix='notices/'+group+'/'+x['name']+'/'+x['version']+'/'
+  for path in z.namelist():
+   if not path.startswith(prefix) or (p/path).exists():continue
+   leaf=path[len(prefix):]
+   if not re.fullmatch(r'(?i)(licen[cs]e|notice|copying|unlicense|third-party|sdk_license|copyright)[a-z0-9._-]*',leaf):continue
+   raw=z.read(path)
+   if b'\0' in raw or raw.startswith(b'MZ') or len(raw)>3000000:continue
+   (p/path).parent.mkdir(parents=True,exist_ok=True);(p/path).write_bytes(raw);x['notices'].append(path);index.append(dict(path=path,sha256=sha(raw),source='verified reference license text only'))
+ print('CHECK remaining without notice',group,[x['name'] for x in arr if not x['notices']]);print('CHECK supplemented',group,[x['path'] for x in index if x['path'].startswith('notices/'+group+'/')][:28])
+write('notice-provenance.json',index);write('nuget-license-manifest.json',nu);write('rust-license-manifest.json',dict(platform='x86_64-pc-windows-msvc',scope='Cargo metadata including build dependencies; evaluation only',packages=rust))
+
 (p/'PACKAGE-STATUS.txt').write_text('Independent evaluation only. Unsigned Windows x64 self-contained .NET host. Extract entire folder. External MIDI services and hardware not bundled. License review incomplete. Do not redistribute.')
 write('runtime-manifest.json',dict(rid='win-x64',runtime='10.0.14',files=[dict(Path=q.relative_to(p).as_posix(),Bytes=q.stat().st_size,Sha256=sha(q.read_bytes())) for q in sorted(p.rglob('*')) if q.is_file()]))
 '@ | Set-Content audit.py
@@ -213,6 +259,20 @@ if((Get-FileHash "$root/check.djayMidiMapping").Hash -ne $reference['Resources/S
 Write-Host 'CHECK clean extraction mapping passed'
 Set-Location $root
 
+Set-Location $testDir
+
+& './Resources/s4mk3-hid-midi-bridge.exe' --midi-backend bloop --djay6-assignable --generate-mapping "$root/check6.djayMidiMapping"
+if((Get-FileHash "$root/check6.djayMidiMapping").Hash -ne $reference['Resources/S4 MK3 Bridge Windows djay 6.djayMidiMapping']){throw 'Mapping 6 mismatch'}
+Write-Host 'CHECK both extracted mappings passed'
+# Start only the independently built desktop host in the disposable VM. No device interaction.
+$hostProcess=Start-Process -FilePath "$testDir/S4Bridge.exe" -WorkingDirectory $testDir -PassThru
+try {
+ Start-Sleep -Seconds 12
+ $hostProcess.Refresh()
+ Write-Host "CHECK desktop exited=$($hostProcess.HasExited) window=$($hostProcess.MainWindowHandle -ne 0) responding=$($hostProcess.Responding) exitCode=$($hostProcess.ExitCode)"
+} finally {if(!$hostProcess.HasExited){$hostProcess.Kill($true);$hostProcess.WaitForExit()}}
+
+Set-Location $root
 $names = @($reference.Keys) + @($built.Keys) | Sort-Object -Unique
 $rows = foreach ($name in $names) {
     $status = if (!$built.ContainsKey($name)) { 'missing' }
