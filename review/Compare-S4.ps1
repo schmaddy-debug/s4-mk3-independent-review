@@ -66,7 +66,17 @@ $dotnet = Join-Path $env:DOTNET_ROOT 'dotnet.exe'
 $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 Set-Location $app
 if ((& $dotnet --version) -ne '10.0.403') { throw 'SDK mismatch' }
-& $dotnet restore S4Bridge.csproj --locked-mode --source $feed --source https://api.nuget.org/v3/index.json -p:UseSharedCompilation=false
+$config = Join-Path $root 'NuGet.Config'
+@"
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="verified-midi" value="$feed" />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+  </packageSources>
+</configuration>
+"@ | Set-Content -LiteralPath $config -Encoding utf8
+& $dotnet restore S4Bridge.csproj --locked-mode --configfile $config -p:UseSharedCompilation=false
 & $dotnet publish S4Bridge.csproj --no-restore -c Release -r win-x64 --self-contained true -p:PublishTrimmed=false -p:PublishSingleFile=false -p:UseSharedCompilation=false -o $publish
 $symbols = Join-Path $publish 'Windows.Devices.Midi2.pdb'
 if (Test-Path -LiteralPath $symbols) { Move-Item -LiteralPath $symbols -Destination $root }
@@ -132,4 +142,3 @@ $summary += $differences | Group-Object Category,Status | ForEach-Object { "- $(
 $summary += 'See the inventory CSV in the job log for both SHA-256 columns. No binaries retained.'
 $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 if ($differences.Count) { throw "Review required for $($differences.Count) discrepancies. See inventory above." }
-
